@@ -1,0 +1,105 @@
+# Gera o APK do JogoFF com o JasperEngine.
+# Coloque no repositório:
+#   - este arquivo em .github/workflows/gerar-apk.yml
+#   - o projeto: JogoFF.zip na raiz do repositório (ou a pasta do projeto, com o project.yaml)
+# Depois: aba Actions > "Gerar APK" > Run workflow. O APK sai em Artifacts no fim da execução.
+name: Gerar APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      versao_motor:
+        description: "Versão do JasperEngine (vazio = nightly mais recente)"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MOTOR_REPO: Arakuma-Studio/JasperEngine
+    steps:
+      - name: Baixar o repositório
+        uses: actions/checkout@v4
+
+      - name: Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Android SDK (build-tools 35, android-36)
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "build-tools;35.0.0" "platforms;android-36" "platforms;android-35" > /dev/null
+          ls "$ANDROID_HOME/build-tools" "$ANDROID_HOME/platforms"
+
+      - name: Bibliotecas do sistema para o editor
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgl1 libegl1 libglx-mesa0 libxkbcommon0 libxrandr2 libxi6 \
+            libxcursor1 libxinerama1 libpulse0 libasound2t64 libfuse2t64 > /dev/null || true
+
+      - name: Baixar o JasperEngine
+        run: |
+          TAG="${{ github.event.inputs.versao_motor }}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release list -R "$MOTOR_REPO" --limit 40 --json tagName -q '.[].tagName' | grep '^nightly-' | sort -r | head -1)
+          fi
+          echo "Versão do motor: $TAG"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          mkdir -p motor && cd motor
+          gh release download "$TAG" -R "$MOTOR_REPO" -p "JasperEngine-$TAG-linux-x86_64.AppImage"
+          chmod +x ./*.AppImage
+          ./*.AppImage --appimage-extract > /dev/null
+          echo "EDITOR=$PWD/squashfs-root/usr/bin/jasperengine-editor" >> "$GITHUB_ENV"
+
+      - name: Preparar o projeto
+        run: |
+          if ls ./*.zip > /dev/null 2>&1; then
+            mkdir -p projeto && unzip -q -o ./*.zip -d projeto
+            BUSCA=projeto
+          else
+            BUSCA=.
+          fi
+          YAML=$(find "$BUSCA" -name project.yaml -not -path '*/motor/*' | head -1)
+          [ -n "$YAML" ] || { echo "Não achei o project.yaml"; exit 1; }
+          echo "PROJ=$(cd "$(dirname "$YAML")" && pwd)" >> "$GITHUB_ENV"
+          echo "Projeto: $(dirname "$YAML")"
+
+      - name: Baixar o player de Android
+        run: xvfb-run -a "$EDITOR" players download android-universal-gles3-release
+
+      - name: Gerar o APK
+        run: |
+          mkdir -p saida
+          xvfb-run -a "$EDITOR" build --project "$PROJ" --platform android --out "$PWD/saida/android" \
+            --android-format apk 2>&1 | tee build.log
+          test "${PIPESTATUS[0]}" -eq 0
+          find saida -name '*.apk' -exec ls -la {} \;
+
+      - name: Entregar o APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: JogoFF-apk
+          path: saida/**/*.apk
+          if-no-files-found: error
+
+      - name: Log do build (se der erro)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-do-build
+          path: |
+            build.log
+            ${{ env.PROJ }}/.jasperengine/**/*.log
+            ${{ env.PROJ }}/**/build-report.json
+          if-no-files-found: ignore
